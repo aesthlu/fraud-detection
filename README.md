@@ -4,6 +4,8 @@
 
 Détection de fraude sur des transactions par carte bancaire (XGBoost), utilisée comme projet d'apprentissage MLOps.
 
+Choix techniques et architecture : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Installation
 
 ```bash
