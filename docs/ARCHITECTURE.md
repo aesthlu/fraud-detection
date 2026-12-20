@@ -8,7 +8,7 @@ de règle, de workflow…) doit y être reportée dans la même PR que le change
 2. ajouter une entrée au [journal des décisions](#journal-des-décisions) ;
 3. mettre à jour les [limites connues](#limites-connues-et-dette-technique) si besoin.
 
-Dernière mise à jour : 2026-12-20 — état après l'ingestion Spark en architecture médaillon.
+Dernière mise à jour : 2026-12-20 — état après le front Streamlit.
 
 ---
 
@@ -32,8 +32,10 @@ Projet d'apprentissage MLOps : détection de fraude sur des transactions par car
 │                     ▼                │   │        ▼                         │   │  /predict/batch│
 │ Model Registry : alias @champion ────┼──►│ workflow CD : build → test → push├──►│                │
 │   scripts/release_model.sh           │   │                                  │   │                │
-└──────────────────────────────────────┘   └──────────────────────────────────┘   └────────────────┘
-                     CI (chaque PR / push) : ruff · mypy · pytest
+└──────────────────────────────────────┘   └──────────────────────────────────┘   └───────▲────────┘
+                     CI (chaque PR / push) : ruff · mypy · pytest                          │ HTTP
+                                                                  front Streamlit (local) ──┘
+                                                                  accueil · transaction · fichier
 ```
 
 Étapes de la feuille de route :
@@ -47,6 +49,7 @@ Projet d'apprentissage MLOps : détection de fraude sur des transactions par car
 | 4 | API FastAPI + Docker | ✅ |
 | 5 | CD : image publiée sur GHCR | ✅ |
 | 5b | Ingestion PySpark en architecture médaillon (bronze / silver / gold) | ✅ |
+| 5c | Front Streamlit multipage, client de l'API | ✅ |
 | 6 | Monitoring (prédictions, dérive, Evidently + MLflow) | à faire |
 | 7 | Orchestration (ré-entraînement planifié, promotion) | à faire |
 
@@ -62,6 +65,7 @@ Projet d'apprentissage MLOps : détection de fraude sur des transactions par car
 | Format du lake | Parquet (pyarrow côté pandas) | pyarrow 25 |
 | Suivi d'expériences, registry | MLflow, backend SQLite local | 3.17.2 |
 | API | FastAPI + Uvicorn, validation Pydantic | 0.136 / 0.54 |
+| Front | Streamlit (groupe uv `front`, avec requests et watchdog) | 1.68 |
 | Conteneur | Docker, base `python:3.12-slim` | — |
 | Registre d'images | GitHub Container Registry (ghcr.io) | — |
 | Tests | pytest (+ httpx2 pour le client de test) | 9.1 |
@@ -90,8 +94,15 @@ src/fraud_detection/
   pipeline.py           # orchestration d'un entraînement = un run MLflow
   registry.py           # promotion @champion, export du champion
   api.py                # API de scoring
+  front/                # front Streamlit (section 7) : client de l'API, jamais du modèle
+    app.py              #   point d'entrée : navigation, état de l'API dans la barre latérale
+    api_client.py       #   seuls appels HTTP du front (timeout, erreurs traduites)
+    ui.py               #   éléments partagés (cache de /health, formats français)
+    views/              #   accueil.py, transaction.py, lot.py
+    examples.json       #   8 transactions réelles du jeu de test (4 fraudes, 4 légitimes)
+.streamlit/config.toml  # Streamlit : localhost seulement, sans télémétrie
 scripts/release_model.sh  # publie le champion en release GitHub
-tests/                  # 42 tests sur données synthétiques
+tests/                  # 54 tests sur données synthétiques
 Dockerfile, .dockerignore
 .github/workflows/      # ci.yml, cd.yml
 ```
@@ -180,12 +191,25 @@ Non versionnés (`.gitignore`) : `data/` (dont `data/lake/`), `mlflow.db`, `mlru
     validé par Pydantic (`Time ≥ 0`, `Amount ≥ 0`, tous les champs requis) → 422 sinon.
   - Le modèle est chargé une seule fois au démarrage (`lifespan`).
   - La décision applique le seuil métier côté serveur ; chaque réponse porte la version du modèle.
+- **Front Streamlit** (`uv run streamlit run src/fraud_detection/front/app.py`, port 8501) :
+  - **client de l'API** (`API_URL`, défaut `http://localhost:8001`) : il ne charge ni le modèle
+    ni le seuil ; toute la décision reste dans l'API (D20, D28) ;
+  - pages : **Accueil** (modèle en service, métriques expliquées en clair) · **Analyser une
+    transaction** (formulaire prérempli par un exemple réel, verdict, comparaison avec la réalité,
+    historique de session) · **Analyser un fichier** (CSV validé avant envoi, paquets de 1000,
+    comparaison avec `Class` si présente, filtre des alertes, export CSV) ;
+  - état de l'API dans la barre latérale, `/health` mis en cache 10 s (`st.cache_data`) ;
+    page bloquée avec un message clair si l'API est injoignable ;
+  - `st.session_state` garde le formulaire, l'historique et le résultat du fichier entre deux
+    exécutions du script (Streamlit le relance à chaque interaction) ;
+  - `.streamlit/config.toml` : `server.address = "localhost"`, `headless`,
+    `gatherUsageStats = false`.
 
 ## 8. Conteneurisation
 
 - `Dockerfile` : `python:3.12-slim` + `libgomp1` (requis par XGBoost) + uv.
-- `uv sync --no-default-groups` : ni les outils de dev ni PySpark (groupe `spark`) dans l'image ;
-  l'API n'a besoin ni de Spark ni de Java.
+- `uv sync --no-default-groups` : ni les outils de dev, ni PySpark (groupe `spark`), ni Streamlit
+  (groupe `front`) dans l'image ; l'API n'a besoin ni de Spark, ni de Java, ni du front.
 - Ordre des couches pour le cache : dépendances (`uv sync --no-install-project`) → code → modèle.
 - Cache de uv monté pendant le build (`--mount=type=cache`), jamais copié dans l'image.
 - Utilisateur non-root (`app`, uid 1000), `HEALTHCHECK` sur `/health`, port 8000.
@@ -214,7 +238,7 @@ Non versionnés (`.gitignore`) : `data/` (dont `data/lake/`), `mlflow.db`, `mlru
 
 ## 10. Qualité et tests
 
-- **42 tests** (`uv run pytest`, ~55 s ; `-m "not slow and not spark"` pour les tests unitaires, ~6 s).
+- **54 tests** (`uv run pytest`, ~55 s ; `-m "not slow and not spark"` pour les tests rapides, ~7 s).
   Marqueurs : `slow` (entraînement de bout en bout), `spark` (couches médaillon, Java requis,
   ignorés si Java est absent).
 - Données **synthétiques** générées dans `tests/conftest.py` (mêmes colonnes que le vrai
@@ -224,7 +248,9 @@ Non versionnés (`.gitignore`) : `data/` (dont `data/lake/`), `mlflow.db`, `mlru
   rechargement du champion, API (prédictions, seuil, validation des entrées), couches médaillon
   (types bronze, idempotence par contenu, chaque règle de quarantaine, dédoublonnage entre
   ingestions, seuil bloquant, colonne manquante, split gold = split pandas, relecture sans Spark,
-  empreinte), score réévalué du champion.
+  empreinte), score réévalué du champion, front (client HTTP : erreurs traduites, découpage en
+  paquets ; pages avec `streamlit.testing.v1.AppTest` et une fausse API : accueil, verdict d'un
+  exemple, API éteinte, fichier scoré et comparé à `Class`, colonnes manquantes).
 - Isolation : chaque test MLflow utilise sa propre base SQLite dans `tmp_path`.
 - pre-commit (à chaque commit) : fichiers > 1 Mo bloqués, YAML/TOML valides, ruff, mypy.
   ruff et mypy viennent de l'environnement uv (mêmes versions qu'en CI).
@@ -410,6 +436,19 @@ Les entrées ne sont jamais supprimées : une décision remplacée est marquée 
 - **Conséquences** : l'image reste à 1,4 Go ; `uv sync --no-default-groups` en local
   n'installe pas Spark.
 
+### D28 — Front Streamlit, client de l'API · 2026-12-20 · étape 5c
+- **Contexte** : besoin d'une interface pour des utilisateurs non techniques ; objectif
+  d'apprentissage de Streamlit.
+- **Décision** : front Streamlit multipage (`st.navigation`) qui **appelle l'API** en HTTP
+  (`api_client.py`, seul point d'appel), au lieu de charger le modèle. Groupe uv `front`,
+  hors de l'image de l'API. Streamlit limité à `localhost`, télémétrie désactivée.
+  Exemples réels embarqués (`examples.json`) pour essayer l'outil sans connaître V1…V28.
+- **Alternatives** : Streamlit chargeant le modèle (pas d'API) — écarté : décision dupliquée
+  (seuil), autres clients impossibles, monitoring de l'étape 6 plus difficile, front lourd ;
+  front web (React…) — écarté : hors du périmètre d'apprentissage.
+- **Conséquences** : l'API doit tourner pour que le front serve ; le front n'est ni
+  conteneurisé ni livré par la CD (usage local) ; tests sans API réelle grâce à `AppTest`.
+
 ---
 
 ## Limites connues et dette technique
@@ -425,6 +464,8 @@ Les entrées ne sont jamais supprimées : une décision remplacée est marquée 
 | Spark | Choix pédagogique : sur 144 Mo, Spark (≈ 18 s, JVM, ~400 Mo) est plus lent que pandas (≈ 2 s) | Accepté |
 | PySpark et pandas 3 | PySpark 4.3 avertit d'un support partiel de pandas ≥ 3 ; aucune conversion Spark ↔ pandas n'est utilisée | Si on utilise `toPandas` |
 | Ingestion | Recalcul complet de silver et gold à chaque exécution ; bronze scanné pour l'idempotence | Si les volumes grossissent |
+| Front | Local seulement : ni image Docker, ni CD, ni authentification ; historique perdu à la fermeture de l'onglet | Avant un usage partagé |
+| Front : saisie | V1…V28 (ACP) ne sont pas saisissables par un humain : la saisie manuelle n'a de sens qu'en partant d'un exemple | Lié à l'entrée `Time` / au dataset |
 | Java en local | Détection limitée à `JAVA_HOME`, Homebrew `openjdk@21`, ou un `java` fonctionnel | Accepté |
 | Image | 1,4 Go ; MLflow complet embarqué ; `amd64` seulement (émulée sur Mac Apple Silicon) | Optionnel |
 | `main` | Pas de protection de branche | Dès que possible |

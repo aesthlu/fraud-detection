@@ -38,14 +38,19 @@ dev = [
     "ruff>=0.17.2",
     "types-pyyaml>=6.0.12.20260906",
 ]
+front = [
+    "requests>=2.34.2",
+    "streamlit>=1.68.0",
+    "watchdog>=7.1.1",
+]
 spark = [
     "pyspark>=4.3.0,<5",
 ]
 
 [tool.uv]
-# Groupes installés par `uv sync` et `uv run` : outils de dev + Spark (ingestion).
+# Groupes installés par `uv sync` et `uv run` : outils de dev, Spark (ingestion), Streamlit (front).
 # L'image Docker de l'API n'installe aucun groupe (--no-default-groups).
-default-groups = ["dev", "spark"]
+default-groups = ["dev", "spark", "front"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

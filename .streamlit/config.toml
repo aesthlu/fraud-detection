@@ -1,0 +1,6 @@
+[browser]
+gatherUsageStats = false
+
+[server]
+address = "localhost"   # accessible depuis ce Mac seulement, pas depuis le réseau
+headless = true   # ne pose plus la question de l'e-mail et n'ouvre pas le navigateur tout seul
