@@ -8,7 +8,7 @@ de règle, de workflow…) doit y être reportée dans la même PR que le change
 2. ajouter une entrée au [journal des décisions](#journal-des-décisions) ;
 3. mettre à jour les [limites connues](#limites-connues-et-dette-technique) si besoin.
 
-Dernière mise à jour : 2026-12-19 — état après l'étape 5 (CD).
+Dernière mise à jour : 2026-12-20 — état après l'ingestion Spark en architecture médaillon.
 
 ---
 
@@ -21,7 +21,10 @@ Projet d'apprentissage MLOps : détection de fraude sur des transactions par car
            ENTRAÎNEMENT (local)                       LIVRAISON (GitHub)                 SERVING
 ┌──────────────────────────────────────┐   ┌──────────────────────────────────┐   ┌────────────────┐
 │ data/creditcard.csv                  │   │ release GitHub model-vN          │   │ image Docker   │
-│   │ fraud-detection train            │   │   (model.tar.gz + métriques)     │   │ ghcr.io/...    │
+│   │ fraud-detection ingest (Spark)   │   │   (model.tar.gz + métriques)     │   │ ghcr.io/...    │
+│   ▼                                  │   │        │                         │   │                │
+│ data/lake : bronze → silver → gold   │   │        │                         │   │                │
+│   │ fraud-detection train (pandas)   │   │        │                         │   │                │
 │   ▼                                  │   │        │                         │   │                │
 │ pipeline sklearn ──► run MLflow      │   │ configs/serving.yaml             │   │ API FastAPI    │
 │   (features + XGBoost)  (mlflow.db)  │   │   model_release: model-vN        │   │  /health       │
@@ -43,6 +46,7 @@ Projet d'apprentissage MLOps : détection de fraude sur des transactions par car
 | 3 | CI GitHub Actions | ✅ |
 | 4 | API FastAPI + Docker | ✅ |
 | 5 | CD : image publiée sur GHCR | ✅ |
+| 5b | Ingestion PySpark en architecture médaillon (bronze / silver / gold) | ✅ |
 | 6 | Monitoring (prédictions, dérive, Evidently + MLflow) | à faire |
 | 7 | Orchestration (ré-entraînement planifié, promotion) | à faire |
 
@@ -54,6 +58,8 @@ Projet d'apprentissage MLOps : détection de fraude sur des transactions par car
 | Gestion d'environnement | uv (`pyproject.toml` + `uv.lock`) | 0.12.22 |
 | Modèle | XGBoost (`xgboost` sur macOS, `xgboost-cpu` ailleurs) | 3.4.1 |
 | Pipeline ML | scikit-learn + imbalanced-learn (`imblearn.pipeline.Pipeline`) | 1.9.1 / 0.14.2 |
+| Ingestion | PySpark en local (`local[*]`), groupe uv `spark`, Java 21 (Temurin / Homebrew) | 4.3.0 |
+| Format du lake | Parquet (pyarrow côté pandas) | pyarrow 25 |
 | Suivi d'expériences, registry | MLflow, backend SQLite local | 3.17.2 |
 | API | FastAPI + Uvicorn, validation Pydantic | 0.136 / 0.54 |
 | Conteneur | Docker, base `python:3.12-slim` | — |
@@ -69,9 +75,15 @@ configs/
   train.yaml            # tout ce qui influence l'entraînement (enregistré dans chaque run)
   serving.yaml          # release du modèle embarqué dans l'image publiée
 src/fraud_detection/
-  __init__.py           # CLI : fraud-detection train | export
+  __init__.py           # CLI : fraud-detection ingest | train | export
   config.py             # chargement YAML, aplatissement pour mlflow.log_params
-  ingestion.py          # lecture CSV, split temporel train/val/test
+  ingestion.py          # lecture CSV ou des splits gold, split temporel pandas
+  lake/                 # ingestion Spark, architecture médaillon (section 4)
+    spark.py            #   session Spark locale
+    bronze.py           #   CSV brut → Parquet, tout en texte, traçabilité, idempotent
+    silver.py           #   schéma, contrôles qualité, quarantaine, dédoublonnage
+    gold.py             #   split temporel, Parquet par split, manifeste + empreinte
+    run.py              #   enchaîne les couches, run MLflow d'ingestion
   features.py           # FeatureBuilder (transformer sklearn)
   train.py              # construction du pipeline (features → rééchantillonnage → XGBoost)
   evaluate.py           # métriques, coût métier, seuil, courbe PR
@@ -79,12 +91,12 @@ src/fraud_detection/
   registry.py           # promotion @champion, export du champion
   api.py                # API de scoring
 scripts/release_model.sh  # publie le champion en release GitHub
-tests/                  # 31 tests sur données synthétiques
+tests/                  # 42 tests sur données synthétiques
 Dockerfile, .dockerignore
 .github/workflows/      # ci.yml, cd.yml
 ```
 
-Non versionnés (`.gitignore`) : `data/`, `mlflow.db`, `mlruns/`, `model/`, `model.tar.gz`.
+Non versionnés (`.gitignore`) : `data/` (dont `data/lake/`), `mlflow.db`, `mlruns/`, `model/`, `model.tar.gz`.
 
 ## 4. Données
 
@@ -92,11 +104,26 @@ Non versionnés (`.gitignore`) : `data/`, `mlflow.db`, `mlruns/`, `model/`, `mod
   Colonnes : `Time` (secondes depuis la première transaction), `V1`…`V28` (composantes PCA
   anonymisées), `Amount`, `Class` (cible).
 - **Pas dans Git** (144 Mo > limite GitHub de 100 Mo). Récupération manuelle depuis Kaggle.
-  Traçabilité : l'empreinte MD5 du fichier est enregistrée dans chaque run (`tag data_md5`),
-  et le jeu d'entraînement via `mlflow.log_input`.
-- **Split temporel** (`ingestion.temporal_split`) : 60 % les plus anciens → train,
-  20 % suivants → validation, 20 % les plus récents → test. Jamais de mélange aléatoire :
-  en production, on prédit toujours le futur.
+- **Ingestion** (`fraud-detection ingest`, Spark) en architecture **médaillon**, dans `data/lake/` :
+
+  | Couche | Contenu | Règles |
+  |---|---|---|
+  | 🥉 bronze `bronze/transactions` | CSV tel quel, **toutes colonnes en texte** + `_ingestion_id`, `_ingested_at`, `_source_file`, `_source_md5` | ajout seulement, partition `_ingestion_date`, idempotent : un contenu déjà ingéré (même MD5) est ignoré |
+  | 🥈 silver `silver/transactions` | colonnes typées (`SILVER_SCHEMA`), une ligne = une transaction valide et unique | `try_cast` ; lignes invalides → `quarantine/` avec leur raison (manquant, non numérique, `Class` ∉ {0,1}, montant ou temps négatif) ; doublons retirés (1ʳᵉ ingestion gardée) ; **échec si > 1 % de rejets** (`max_rejected_ratio`) ; `_quality_report.json` |
+  | 🥇 gold `gold/fraud_training` | colonnes métier + `split`, partitionné `split=train/val/test` | split temporel identique à pandas (`percentile` exact) ; `_manifest.json` : bornes, effectifs, empreinte, rapport qualité |
+
+  Chaque couche est recalculée depuis la précédente (`overwrite`), sauf bronze (`append`).
+  Sur le vrai dataset : 0 rejet, **1 081 doublons retirés (dont 19 fraudes)** → 283 726 lignes.
+- **Lecture par l'entraînement** : `data.source: gold` (défaut) lit gold avec pandas, sans Spark
+  (`ingestion.load_gold_splits`, lignes triées pour la reproductibilité, effectifs vérifiés contre
+  le manifeste) ; `data.source: csv` garde l'ancien circuit (CSV + `temporal_split` pandas).
+- **Traçabilité** : empreinte du contenu gold (`data_fingerprint`, somme des `xxhash64` des lignes,
+  indépendante de l'ordre) en tag de chaque run d'entraînement, manifeste gold en artefact ;
+  run par ingestion dans l'expérience `fraud_detection_ingestion` (rejets, doublons, durées).
+  En mode `csv` : MD5 du fichier (`data_md5`).
+- **Split temporel** : 60 % les plus anciens → train, 20 % suivants → validation,
+  20 % les plus récents → test. Jamais de mélange aléatoire : en production, on prédit toujours
+  le futur. Bornes actuelles : `Time` ≤ 120 393 s / ≤ 145 234 s.
 
 ## 5. Features et modèle
 
@@ -113,14 +140,16 @@ Non versionnés (`.gitignore`) : `data/`, `mlflow.db`, `mlruns/`, `model/`, `mod
   (fraude manquée = 100, fausse alerte = 1 ; grille de 0,001 à 0,99). Il est enregistré
   comme métrique du run et comme tag `threshold` de la version du modèle.
 
-Champion actuel : **v3** — test : coût 1549, AP 0,789, ROC-AUC 0,977, rappel 81 %,
-précision 29 %, seuil 0,015.
+- **En production** (`serving.yaml`) : **v3** — entraîné sur le CSV brut ; coût 1549 sur l'ancien
+  test, **1543 sur le test gold** ; AP 0,789, ROC-AUC 0,977, rappel 81 %, précision 29 %, seuil 0,015.
+- **Champion du registry local** : **v8** — entraîné sur gold ; coût 1542, AP 0,7905, rappel 81 %,
+  précision 30 %, seuil 0,015. L'écart avec v3 (1 point) n'est pas significatif ; pas de release.
 
 ## 6. Suivi des expériences et Model Registry
 
 - **Backend** : `sqlite:///mlflow.db` (local), artefacts dans `mlruns/`.
 - **Un entraînement = un run** (`pipeline.run_training`) qui contient : la config complète
-  aplatie, `data_md5`, tailles et taux de fraude des splits, `fit_seconds`, `threshold`,
+  aplatie, `data_source` et `data_fingerprint` (ou `data_md5`), le manifeste gold, tailles et taux de fraude des splits, `fit_seconds`, `threshold`,
   métriques `val_*` et `test_*`, la courbe PR, le modèle avec sa signature et un exemple d'entrée.
 - **Sérialisation** : skops (format sûr, par défaut dans MLflow 3). Les classes autorisées
   au chargement sont listées dans `pipeline.TRUSTED_TYPES`.
@@ -129,6 +158,10 @@ précision 29 %, seuil 0,015.
 - **Promotion** (`registry.promote_if_better`) : la nouvelle version devient champion si
   `test_business_cost` est **strictement inférieur** à celui du champion
   (`promotion_metric` et `promotion_mode: minimize` dans la config).
+  Le champion est d'abord **réévalué sur le même test** que la nouvelle version, avec son propre
+  seuil (`pipeline.rescore_champion`) : le score enregistré à son entraînement peut venir d'un
+  autre jeu de test si les données ont changé.
+- **Expériences** : `fraud_detection` (entraînements), `fraud_detection_ingestion` (ingestions).
 
 ## 7. Serving
 
@@ -151,6 +184,8 @@ précision 29 %, seuil 0,015.
 ## 8. Conteneurisation
 
 - `Dockerfile` : `python:3.12-slim` + `libgomp1` (requis par XGBoost) + uv.
+- `uv sync --no-default-groups` : ni les outils de dev ni PySpark (groupe `spark`) dans l'image ;
+  l'API n'a besoin ni de Spark ni de Java.
 - Ordre des couches pour le cache : dépendances (`uv sync --no-install-project`) → code → modèle.
 - Cache de uv monté pendant le build (`--mount=type=cache`), jamais copié dans l'image.
 - Utilisateur non-root (`app`, uid 1000), `HEALTHCHECK` sur `/health`, port 8000.
@@ -161,7 +196,7 @@ précision 29 %, seuil 0,015.
 
 | Workflow | Déclencheur | Jobs |
 |---|---|---|
-| `ci.yml` | PR + push sur `main` | **Lint et typage** (ruff check, ruff format --check, mypy) · **Tests** (pytest, rapport JUnit en artefact) |
+| `ci.yml` | PR + push sur `main` | **Lint et typage** (ruff check, ruff format --check, mypy) · **Tests** (Java 21 via `setup-java`, pytest, rapport JUnit en artefact) |
 | `cd.yml` | PR + push sur `main` + manuel | **Image Docker** : télécharge la release de `serving.yaml` → build → test du conteneur → push sur ghcr.io (sur `main` uniquement) |
 
 - `uv sync --locked` : échec si `uv.lock` n'est pas synchronisé avec `pyproject.toml`.
@@ -179,12 +214,17 @@ précision 29 %, seuil 0,015.
 
 ## 10. Qualité et tests
 
-- **31 tests** (`uv run pytest`, ~40 s ; `-m "not slow"` pour les tests unitaires, ~6 s).
+- **42 tests** (`uv run pytest`, ~55 s ; `-m "not slow and not spark"` pour les tests unitaires, ~6 s).
+  Marqueurs : `slow` (entraînement de bout en bout), `spark` (couches médaillon, Java requis,
+  ignorés si Java est absent).
 - Données **synthétiques** générées dans `tests/conftest.py` (mêmes colonnes que le vrai
   dataset, signal facile) : aucun besoin du CSV, ni en local ni en CI.
 - Couverture : features, split temporel (aucune fuite passé/futur), coût et seuil, règles de
   promotion, config, entraînement de bout en bout (`none` et `smoteenn`), reproductibilité,
-  rechargement du champion, API (prédictions, seuil, validation des entrées).
+  rechargement du champion, API (prédictions, seuil, validation des entrées), couches médaillon
+  (types bronze, idempotence par contenu, chaque règle de quarantaine, dédoublonnage entre
+  ingestions, seuil bloquant, colonne manquante, split gold = split pandas, relecture sans Spark,
+  empreinte), score réévalué du champion.
 - Isolation : chaque test MLflow utilise sa propre base SQLite dans `tmp_path`.
 - pre-commit (à chaque commit) : fichiers > 1 Mo bloqués, YAML/TOML valides, ruff, mypy.
   ruff et mypy viennent de l'environnement uv (mêmes versions qu'en CI).
@@ -212,6 +252,7 @@ Les entrées ne sont jamais supprimées : une décision remplacée est marquée 
 - **Décision** : `data/`, `mlflow.db`, `mlruns/`, `model/` dans `.gitignore` ; empreinte MD5
   des données dans chaque run.
 - **Alternatives** : DVC (reporté, voir limites).
+- *Complétée par D24* : l'empreinte de référence est désormais celle du contenu gold.
 
 ### D04 — Configuration YAML enregistrée dans chaque run · 2026-10-25 · étape 1
 - **Décision** : tout ce qui influence l'entraînement est dans `configs/train.yaml`,
@@ -267,7 +308,8 @@ Les entrées ne sont jamais supprimées : une décision remplacée est marquée 
   alors que son coût était 12 % plus élevé.
 - **Décision** : `promotion_metric: test_business_cost`, `promotion_mode: minimize`,
   amélioration stricte exigée. Champion remis manuellement sur v3.
-- **Conséquences** : voir limites (pas de marge, pas de garde-fous, pas de ré-évaluation).
+- **Conséquences** : voir limites (pas de marge, pas de garde-fous). La ré-évaluation du
+  champion est traitée par D26.
 
 ### D14 — Sérialisation skops avec types autorisés explicites · 2026-10-25 · étape 1
 - **Contexte** : MLflow 3 sérialise avec skops et refuse les classes non déclarées.
@@ -328,6 +370,46 @@ Les entrées ne sont jamais supprimées : une décision remplacée est marquée 
   authentification par `GITHUB_TOKEN`, tags `sha-*` / `latest` / `model-vN`, `linux/amd64`.
 - **Alternatives** : déploiement continu vers un hébergeur — reporté (demande un compte).
 
+### D24 — Ingestion PySpark en architecture médaillon · 2026-12-20 · étape 5b
+- **Contexte** : objectif d'apprentissage (Spark, organisation d'un lakehouse). Le volume
+  (144 Mo) ne l'exige pas.
+- **Décision** : `fraud-detection ingest` construit bronze (brut en texte, append, idempotent),
+  silver (typé, validé, quarantaine) et gold (splits du modèle) en Parquet dans `data/lake/`.
+  Spark s'arrête à gold : features, modèle et API restent en pandas, ce qui préserve D07.
+  L'entraînement lit gold avec pandas et ne dépend pas de Spark.
+- **Alternatives** : Spark jusqu'aux features (écarté : l'API devrait embarquer Spark, ou
+  dupliquer les transformations) ; pandas seul (plus simple et plus rapide ici, mais sans
+  apprentissage de Spark) ; Delta Lake (reporté : ajoute un format et un connecteur).
+- **Conséquences** : Java requis en local et en CI ; ingestion ≈ 18 s contre ≈ 2 s en pandas ;
+  `data.source: csv` garde l'ancien circuit en repli.
+
+### D25 — Dédoublonnage dans silver · 2026-12-20 · étape 5b
+- **Contexte** : le CSV contient 1 081 lignes strictement identiques (dont 19 fraudes, 18 dans
+  le train). Un doublon des deux côtés d'une borne de split est une fuite entre train et test.
+- **Décision** : silver retire les doublons sur les colonnes métier, en gardant la première
+  ingestion (fenêtre ordonnée par `_ingested_at`, déterministe).
+- **Alternatives** : `dropDuplicates()` (garde une ligne au hasard) ; garder les doublons
+  (des transactions identiques à la seconde près sur 30 colonnes sont très improbables).
+- **Conséquences** : le jeu de test change légèrement (74 fraudes au lieu de 75) ; les scores
+  ne sont plus comparables à ceux enregistrés avant (→ D26).
+
+### D26 — Champion réévalué sur le même test avant promotion · 2026-12-20 · étape 5b
+- **Contexte** : comparer le score de test d'une nouvelle version au score *enregistré* du
+  champion n'est équitable que si le test est identique ; D25 change le test.
+- **Décision** : `rescore_champion` recharge `@champion`, le note sur le test courant avec son
+  propre seuil, et ce score est passé à `promote_if_better(champion_score=...)`.
+- **Mesure** : v3 = 1549 sur l'ancien test, 1543 sur le test gold ; v8 (gold) = 1542 → promu.
+- **Conséquences** : un entraînement charge un modèle de plus (~1 s) ; seules les métriques
+  `test_*` calculées par `compute_metrics` sont réévaluables.
+
+### D27 — PySpark dans un groupe uv séparé, hors de l'image · 2026-12-20 · étape 5b
+- **Décision** : groupe `spark` installé par défaut en local et en CI (`default-groups`) ;
+  le Dockerfile utilise `--no-default-groups` ; tests marqués `spark`, ignorés sans Java ;
+  CI : `actions/setup-java` v6.3.0 (Temurin 21), épinglée par SHA.
+- **Alternatives** : PySpark en dépendance principale (≈ 400 Mo de plus dans l'image de l'API).
+- **Conséquences** : l'image reste à 1,4 Go ; `uv sync --no-default-groups` en local
+  n'installe pas Spark.
+
 ---
 
 ## Limites connues et dette technique
@@ -335,11 +417,15 @@ Les entrées ne sont jamais supprimées : une décision remplacée est marquée 
 | Sujet | Limite | Quand la traiter |
 |---|---|---|
 | Entrée de l'API | `Time` = secondes depuis le début du dataset, pas un horodatage réel | Avant un usage réel |
-| Promotion | Pas de marge minimale, pas de seuils minimaux de rappel/précision, champion non ré-évalué sur le même test | Étape 7 |
+| Promotion | Pas de marge minimale (v8 promu pour 1 point d'écart), pas de seuils minimaux de rappel/précision | Étape 7 |
 | Évaluation | ~75 fraudes dans le test : les écarts faibles sont du bruit | Étape 7 |
 | Coût métier | Ratio 100:1 = hypothèse ; il change le seuil et le classement des modèles | À valider |
 | Registry | Local (`mlflow.db`) : non partagé, non sauvegardé | Si travail à plusieurs |
-| Données | Non versionnées (MD5 seulement) | Optionnel (DVC) |
+| Données | Lake local non versionné : l'empreinte identifie les données mais ne permet pas de les retrouver (pas de time travel) | Optionnel (Delta Lake / DVC) |
+| Spark | Choix pédagogique : sur 144 Mo, Spark (≈ 18 s, JVM, ~400 Mo) est plus lent que pandas (≈ 2 s) | Accepté |
+| PySpark et pandas 3 | PySpark 4.3 avertit d'un support partiel de pandas ≥ 3 ; aucune conversion Spark ↔ pandas n'est utilisée | Si on utilise `toPandas` |
+| Ingestion | Recalcul complet de silver et gold à chaque exécution ; bronze scanné pour l'idempotence | Si les volumes grossissent |
+| Java en local | Détection limitée à `JAVA_HOME`, Homebrew `openjdk@21`, ou un `java` fonctionnel | Accepté |
 | Image | 1,4 Go ; MLflow complet embarqué ; `amd64` seulement (émulée sur Mac Apple Silicon) | Optionnel |
 | `main` | Pas de protection de branche | Dès que possible |
 | Tests API | Chaque test réentraîne un modèle (~3 s) | Si la suite devient lente |

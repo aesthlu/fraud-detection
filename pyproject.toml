@@ -49,7 +49,10 @@ default-groups = ["dev", "spark"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: tests de bout en bout (entraînement complet sur données synthétiques)"]
+markers = [
+    "slow: tests de bout en bout (entraînement complet sur données synthétiques)",
+    "spark: tests des couches médaillon (nécessitent Java)",
+]
 
 [tool.ruff]
 line-length = 110

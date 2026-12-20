@@ -71,3 +71,13 @@ def test_invalid_mode_raises(client):
 
     with pytest.raises(ValueError, match="promotion_mode"):
         promote_if_better(client, MODEL, v1, "test_business_cost", "minimise")
+
+
+def test_rescored_champion_score_overrides_logged_one(client):
+    # v1 a obtenu 1500 sur l'ancien test ; réévalué sur le nouveau test, il fait 1300.
+    v1 = register(client, cost=1500)
+    promote_if_better(client, MODEL, v1, "test_business_cost", "minimize")
+    v2 = register(client, cost=1400)
+
+    assert not promote_if_better(client, MODEL, v2, "test_business_cost", "minimize", champion_score=1300)
+    assert champion_version(client) == v1
