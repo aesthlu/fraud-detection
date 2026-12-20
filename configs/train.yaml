@@ -3,7 +3,6 @@
 
 data:
   path: data/creditcard.csv   # source brute, lue par `fraud-detection ingest`
-  target: Class
   # Ce que lit `fraud-detection train` :
   #   gold -> les splits préparés par Spark (lancer `ingest` avant)
   #   csv  -> le CSV brut, découpé par pandas (sans Spark ni Java)

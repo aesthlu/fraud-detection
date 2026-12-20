@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
-SECONDS_PER_DAY = 24 * 3600
+from fraud_detection.schema import SECONDS_PER_DAY
 
 
 class FeatureBuilder(BaseEstimator, TransformerMixin):
@@ -17,11 +17,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        X = X.copy()
-        # Heure de la journée (0-23) : les fraudes sont plus fréquentes la nuit.
-        X["hour"] = (X["Time"] % SECONDS_PER_DAY) // 3600
-        # Montants très asymétriques -> échelle logarithmique.
-        X["Amount_log"] = np.log1p(X["Amount"])
-        # "Time" brut (secondes depuis le début du dataset) ne généralise pas
-        # au futur : on ne le garde pas comme feature.
-        return X.drop(columns=["Time", "Amount"])
+        # `hour` (0-23) : les fraudes sont plus fréquentes la nuit.
+        # `Amount_log` : les montants sont très asymétriques.
+        # `Time` brut (secondes depuis le début du dataset) ne généralise pas au futur.
+        return X.assign(
+            hour=(X["Time"] % SECONDS_PER_DAY) // 3600,
+            Amount_log=np.log1p(X["Amount"]),
+        ).drop(columns=["Time", "Amount"])

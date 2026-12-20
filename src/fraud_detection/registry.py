@@ -43,25 +43,23 @@ def promote_if_better(
     if mode not in ("minimize", "maximize"):
         raise ValueError(f"promotion_mode doit valoir 'minimize' ou 'maximize', pas {mode!r}")
 
-    new_run = client.get_run(_run_id(client.get_model_version(model_name, version)))
-    new_score = new_run.data.metrics[metric]
+    new_score = client.get_run(_run_id(client.get_model_version(model_name, version))).data.metrics[metric]
 
     try:
         champion = client.get_model_version_by_alias(model_name, CHAMPION)
     except MlflowException:
         champion = None  # premier modèle enregistré
+    if champion is not None and champion_score is None:
+        champion_score = client.get_run(_run_id(champion)).data.metrics.get(metric)
 
-    if champion is not None:
-        if champion_score is None:
-            champion_score = client.get_run(_run_id(champion)).data.metrics.get(metric)
-        if champion_score is not None:
-            is_better = new_score < champion_score if mode == "minimize" else new_score > champion_score
-            if not is_better:
-                print(
-                    f"v{version} ({metric}={new_score:.4f}) ne bat pas le champion "
-                    f"v{champion.version} ({champion_score:.4f}) : pas de promotion."
-                )
-                return False
+    if champion is not None and champion_score is not None:
+        better = new_score < champion_score if mode == "minimize" else new_score > champion_score
+        if not better:
+            print(
+                f"v{version} ({metric}={new_score:.4f}) ne bat pas le champion "
+                f"v{champion.version} ({champion_score:.4f}) : pas de promotion."
+            )
+            return False
 
     client.set_registered_model_alias(model_name, CHAMPION, version)
     print(f"v{version} ({metric}={new_score:.4f}) est le nouveau champion.")
@@ -76,12 +74,10 @@ def export_champion(client: MlflowClient, model_name: str, output_dir: str | Pat
     """
     output_dir = Path(output_dir)
     champion = client.get_model_version_by_alias(model_name, CHAMPION)
-    threshold = champion.tags.get("threshold")
-    if threshold is None:
+    if (threshold := champion.tags.get("threshold")) is None:
         raise ValueError(f"La version {champion.version} n'a pas de tag 'threshold'")
 
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
+    shutil.rmtree(output_dir, ignore_errors=True)
     mlflow.artifacts.download_artifacts(
         artifact_uri=f"models:/{model_name}@{CHAMPION}", dst_path=str(output_dir)
     )

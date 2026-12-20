@@ -14,17 +14,16 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, create_model
 
+from fraud_detection.schema import FEATURES, MAX_BATCH_SIZE
+
 MODEL_DIR = Path(os.environ.get("MODEL_DIR", "model"))
 
-# Une transaction a les mêmes colonnes que creditcard.csv (hors Class).
-# V1..V28 sont générés plutôt qu'écrits à la main.
-Transaction = create_model(
-    "Transaction",
-    Time=(float, Field(ge=0, description="Secondes écoulées depuis la première transaction du dataset")),
-    **{f"V{i}": (float, ...) for i in range(1, 29)},  # type: ignore[call-overload]
-    Amount=(float, Field(ge=0, description="Montant de la transaction")),
-)
-FEATURE_ORDER = list(Transaction.model_fields)
+# Une transaction a les colonnes de `schema.FEATURES` : le modèle Pydantic en est généré.
+_TRANSACTION_FIELDS: dict = dict.fromkeys(FEATURES, (float, ...)) | {
+    "Time": (float, Field(ge=0, description="Secondes écoulées depuis la première transaction du dataset")),
+    "Amount": (float, Field(ge=0, description="Montant de la transaction")),
+}
+Transaction = create_model("Transaction", **_TRANSACTION_FIELDS)
 
 
 class Prediction(BaseModel):
@@ -35,7 +34,7 @@ class Prediction(BaseModel):
 
 
 class BatchRequest(BaseModel):
-    transactions: list[Transaction] = Field(min_length=1, max_length=1000)  # type: ignore[valid-type]
+    transactions: list[Transaction] = Field(min_length=1, max_length=MAX_BATCH_SIZE)  # type: ignore[valid-type]
 
 
 class BatchResponse(BaseModel):
@@ -58,18 +57,12 @@ app = FastAPI(title="Fraud detection API", lifespan=lifespan)
 
 
 def score(transactions: list[BaseModel]) -> list[Prediction]:
-    X = pd.DataFrame([t.model_dump() for t in transactions], columns=FEATURE_ORDER)
+    X = pd.DataFrame([t.model_dump() for t in transactions], columns=FEATURES)
     probs = state["model"].predict_proba(X)[:, 1]
-    threshold = state["metadata"]["threshold"]
-    version = str(state["metadata"]["model_version"])
+    threshold, version = state["metadata"]["threshold"], str(state["metadata"]["model_version"])
     return [
-        Prediction(
-            fraud_probability=float(p),
-            is_fraud=bool(p >= threshold),
-            threshold=threshold,
-            model_version=version,
-        )
-        for p in probs
+        Prediction(fraud_probability=p, is_fraud=p >= threshold, threshold=threshold, model_version=version)
+        for p in probs.tolist()
     ]
 
 

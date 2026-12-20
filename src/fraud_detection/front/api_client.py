@@ -13,11 +13,10 @@ from typing import Any
 import pandas as pd
 import requests
 
+from fraud_detection.schema import FEATURES, MAX_BATCH_SIZE
+
 API_URL = os.environ.get("API_URL", "http://localhost:8001").rstrip("/")
 TIMEOUT_SECONDS = 10
-BATCH_SIZE = 1000  # maximum accepté par /predict/batch
-
-FEATURES = ["Time", *[f"V{i}" for i in range(1, 29)], "Amount"]
 EXAMPLES_PATH = Path(__file__).with_name("examples.json")
 
 
@@ -58,14 +57,14 @@ def predict(transaction: dict) -> dict:
 def predict_batch(
     transactions: pd.DataFrame, on_progress: Callable[[float], Any] | None = None
 ) -> pd.DataFrame:
-    """Score un DataFrame de transactions, par paquets de BATCH_SIZE. Une ligne par transaction."""
+    """Score un DataFrame de transactions, par paquets de MAX_BATCH_SIZE. Une ligne par transaction."""
     results = []
-    for start in range(0, len(transactions), BATCH_SIZE):
-        chunk = transactions.iloc[start : start + BATCH_SIZE][FEATURES]
-        body = {"transactions": json.loads(chunk.to_json(orient="records"))}
+    for start in range(0, len(transactions), MAX_BATCH_SIZE):
+        chunk = transactions.iloc[start : start + MAX_BATCH_SIZE][FEATURES]
+        body = {"transactions": chunk.to_dict(orient="records")}
         results.extend(_request("POST", "/predict/batch", json=body)["predictions"])
         if on_progress:
-            on_progress(min(1.0, (start + BATCH_SIZE) / len(transactions)))
+            on_progress(min(1.0, (start + MAX_BATCH_SIZE) / len(transactions)))
     return pd.DataFrame(results, index=transactions.index)
 
 

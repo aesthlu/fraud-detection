@@ -8,7 +8,7 @@ de règle, de workflow…) doit y être reportée dans la même PR que le change
 2. ajouter une entrée au [journal des décisions](#journal-des-décisions) ;
 3. mettre à jour les [limites connues](#limites-connues-et-dette-technique) si besoin.
 
-Dernière mise à jour : 2026-12-20 — état après le front Streamlit.
+Dernière mise à jour : 2026-12-20 — état après la revue de code « production ».
 
 ---
 
@@ -80,8 +80,9 @@ configs/
   serving.yaml          # release du modèle embarqué dans l'image publiée
 src/fraud_detection/
   __init__.py           # CLI : fraud-detection ingest | train | export
+  schema.py             # contrat des données : colonnes, cible, splits, taille max d'un lot (source unique)
   config.py             # chargement YAML, aplatissement pour mlflow.log_params
-  ingestion.py          # lecture CSV ou des splits gold, split temporel pandas
+  ingestion.py          # lecture CSV ou des splits gold, split temporel pandas, MD5 de fichier
   lake/                 # ingestion Spark, architecture médaillon (section 4)
     spark.py            #   session Spark locale
     bronze.py           #   CSV brut → Parquet, tout en texte, traçabilité, idempotent
@@ -97,7 +98,7 @@ src/fraud_detection/
   front/                # front Streamlit (section 7) : client de l'API, jamais du modèle
     app.py              #   point d'entrée : navigation, état de l'API dans la barre latérale
     api_client.py       #   seuls appels HTTP du front (timeout, erreurs traduites)
-    ui.py               #   éléments partagés (cache de /health, formats français)
+    ui.py               #   éléments partagés (cache de /health, formats français, arrêt sur erreur)
     views/              #   accueil.py, transaction.py, lot.py
     examples.json       #   8 transactions réelles du jeu de test (4 fraudes, 4 légitimes)
 .streamlit/config.toml  # Streamlit : localhost seulement, sans télémétrie
@@ -448,6 +449,22 @@ Les entrées ne sont jamais supprimées : une décision remplacée est marquée 
   front web (React…) — écarté : hors du périmètre d'apprentissage.
 - **Conséquences** : l'API doit tourner pour que le front serve ; le front n'est ni
   conteneurisé ni livré par la CD (usage local) ; tests sans API réelle grâce à `AppTest`.
+
+### D29 — Contrat des données dans un module unique `schema.py` · 2026-12-20 · revue
+- **Contexte** : la liste des colonnes (`Time`, `V1`…`V28`, `Amount`) et la cible étaient
+  définies quatre fois (silver, API, client du front, `configs/train.yaml` → `data.target`),
+  la liste des splits deux fois, la taille max d'un lot (1000) deux fois, `file_md5` deux fois.
+  Changer une colonne obligeait à modifier plusieurs fichiers sans rien pour signaler un oubli.
+- **Décision** : `src/fraud_detection/schema.py`, sans aucune dépendance, est la source unique
+  (`FEATURES`, `TARGET`, `COLUMNS`, `SPLITS`, `SECONDS_PER_DAY`, `MAX_BATCH_SIZE`). Silver,
+  gold, l'entraînement, l'API (modèle Pydantic généré depuis `FEATURES`) et le front l'importent.
+  `data.target` est retiré de la config : la cible fait partie du contrat des données, pas d'un
+  réglage d'entraînement. `file_md5` n'existe plus que dans `ingestion.py`.
+- **Alternatives** : garder les constantes dans `lake/silver.py` — écarté : le front et l'API
+  auraient dû importer un module qui dépend de PySpark ; les lire depuis la config — écarté :
+  le front et l'API n'ont pas la config d'entraînement.
+- **Conséquences** : les runs d'entraînement n'ont plus le paramètre `data.target` dans MLflow ;
+  comportement identique (même empreinte gold `bbcfa55b968ce61c-283726`, 54 tests verts).
 
 ---
 

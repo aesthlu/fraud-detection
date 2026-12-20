@@ -12,9 +12,8 @@ from pathlib import Path
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from fraud_detection.lake.silver import BUSINESS_COLUMNS, TARGET, check_schema
-
-SPLITS = ("train", "val", "test")
+from fraud_detection.lake.silver import check_schema
+from fraud_detection.schema import COLUMNS, SPLITS, TARGET
 
 
 def temporal_cutoffs(df: DataFrame, train_ratio: float, val_ratio: float) -> tuple[float, float]:
@@ -37,7 +36,7 @@ def fingerprint(df: DataFrame) -> str:
     Chaque ligne est hachée (xxhash64), puis on additionne : deux jeux de données
     identiques donnent la même empreinte, même écrits dans un autre ordre ou découpage.
     """
-    row = df.agg(F.sum(F.xxhash64(*BUSINESS_COLUMNS).cast("decimal(38,0)")).alias("h"), F.count("*")).first()
+    row = df.agg(F.sum(F.xxhash64(*COLUMNS).cast("decimal(38,0)")).alias("h"), F.count("*")).first()
     assert row is not None
     return f"{int(row[0]) % (1 << 64):016x}-{row[1]}"
 
@@ -54,7 +53,7 @@ def build_gold(
 
     train_end, val_end = temporal_cutoffs(silver, train_ratio, val_ratio)
 
-    gold = silver.select(*BUSINESS_COLUMNS).withColumn(
+    gold = silver.select(*COLUMNS).withColumn(
         "split",
         F.when(F.col("Time") <= train_end, "train").when(F.col("Time") <= val_end, "val").otherwise("test"),
     )
@@ -74,8 +73,7 @@ def build_gold(
         "splits": {s: counts.get(s, {"rows": 0, "frauds": 0}) for s in SPLITS},
         "fingerprint": fingerprint(written),
     }
-    silver_report = Path(silver_path, "_quality_report.json")
-    if silver_report.exists():
+    if (silver_report := Path(silver_path, "_quality_report.json")).exists():
         manifest["silver_quality"] = json.loads(silver_report.read_text())
     Path(gold_path, "_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
     return manifest
