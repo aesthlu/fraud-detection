@@ -38,10 +38,21 @@ dev = [
     "ruff>=0.17.2",
     "types-pyyaml>=6.0.12.20260906",
 ]
+spark = [
+    "pyspark>=4.3.0,<5",
+]
+
+[tool.uv]
+# Groupes installés par `uv sync` et `uv run` : outils de dev + Spark (ingestion).
+# L'image Docker de l'API n'installe aucun groupe (--no-default-groups).
+default-groups = ["dev", "spark"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: tests de bout en bout (entraînement complet sur données synthétiques)"]
+markers = [
+    "slow: tests de bout en bout (entraînement complet sur données synthétiques)",
+    "spark: tests des couches médaillon (nécessitent Java)",
+]
 
 [tool.ruff]
 line-length = 110

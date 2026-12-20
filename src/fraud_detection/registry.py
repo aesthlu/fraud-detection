@@ -24,13 +24,21 @@ def _run_id(model_version) -> str:
 
 
 def promote_if_better(
-    client: MlflowClient, model_name: str, version: str, metric: str, mode: str = "minimize"
+    client: MlflowClient,
+    model_name: str,
+    version: str,
+    metric: str,
+    mode: str = "minimize",
+    champion_score: float | None = None,
 ) -> bool:
     """Donne l'alias « champion » à la nouvelle version si elle bat l'actuel champion.
 
     L'API de serving chargera toujours `models:/<nom>@champion` : promouvoir un
     modèle revient donc à déplacer cet alias, sans redéployer de code.
     `mode` vaut "minimize" pour un coût, "maximize" pour un score (AUC, AP...).
+    `champion_score` : score du champion recalculé sur le même test que la nouvelle version.
+    Sans lui, on compare au score enregistré lors de son entraînement, qui peut venir
+    d'un autre jeu de test si les données ont changé.
     """
     if mode not in ("minimize", "maximize"):
         raise ValueError(f"promotion_mode doit valoir 'minimize' ou 'maximize', pas {mode!r}")
@@ -44,7 +52,8 @@ def promote_if_better(
         champion = None  # premier modèle enregistré
 
     if champion is not None:
-        champion_score = client.get_run(_run_id(champion)).data.metrics.get(metric)
+        if champion_score is None:
+            champion_score = client.get_run(_run_id(champion)).data.metrics.get(metric)
         if champion_score is not None:
             is_better = new_score < champion_score if mode == "minimize" else new_score > champion_score
             if not is_better:

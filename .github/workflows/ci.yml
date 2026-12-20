@@ -44,6 +44,11 @@ jobs:
         with:
           version: "0.12.22"
           enable-cache: true
+      # PySpark tourne sur la JVM : les tests des couches médaillon ont besoin de Java.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
       - run: uv sync --locked
       # Les tests génèrent leurs propres données : pas besoin de creditcard.csv.
       - run: uv run pytest -p no:warnings --junitxml=test-results.xml

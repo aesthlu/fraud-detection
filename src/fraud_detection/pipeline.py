@@ -4,12 +4,13 @@ import time
 import mlflow
 from mlflow import MlflowClient
 from mlflow.data.pandas_dataset import from_pandas
+from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
 
 from fraud_detection.config import flatten
 from fraud_detection.evaluate import business_threshold, compute_metrics, plot_pr_curve
-from fraud_detection.ingestion import load_data, temporal_split
-from fraud_detection.registry import promote_if_better
+from fraud_detection.ingestion import load_data, load_gold_splits, temporal_split
+from fraud_detection.registry import CHAMPION, promote_if_better
 from fraud_detection.train import build_model
 
 TRUSTED_TYPES = [
@@ -31,6 +32,26 @@ def file_md5(path: str) -> str:
     return h.hexdigest()
 
 
+def rescore_champion(client, model_name, metric, X_test, y_test, cost_fn, cost_fp) -> float | None:
+    """Fait repasser au champion l'examen sur le test actuel, avec son propre seuil.
+
+    Si les données ont changé (nouvelle ingestion, dédoublonnage...), le score enregistré
+    du champion vient d'un autre test : le comparer tel quel ne serait pas équitable.
+    """
+    if not metric.startswith("test_"):
+        return None
+    try:
+        champion = client.get_model_version_by_alias(model_name, CHAMPION)
+    except MlflowException:
+        return None  # pas encore de champion
+    model = mlflow.sklearn.load_model(f"models:/{model_name}@{CHAMPION}")
+    threshold = float(champion.tags["threshold"])
+    metrics = compute_metrics(y_test, model.predict_proba(X_test)[:, 1], threshold, cost_fn, cost_fp)
+    score = metrics[metric.removeprefix("test_")]
+    print(f"Champion v{champion.version} réévalué sur ce test : {metric} = {score:.4f}")
+    return score
+
+
 def run_training(cfg: dict) -> str:
     """Entraîne, évalue et enregistre le modèle dans un seul run MLflow. Retourne le run_id."""
     target = cfg["data"]["target"]
@@ -39,8 +60,17 @@ def run_training(cfg: dict) -> str:
     mlflow.set_tracking_uri(cfg["mlflow"]["tracking_uri"])
     mlflow.set_experiment(cfg["mlflow"]["experiment_name"])
 
-    df = load_data(cfg["data"]["path"])
-    train, val, test = temporal_split(df, cfg["split"]["train_ratio"], cfg["split"]["val_ratio"])
+    source = cfg["data"].get("source", "csv")
+    if source == "gold":
+        train, val, test, manifest = load_gold_splits(cfg["lake"]["gold_path"])
+        data_tags = {"data_source": "gold", "data_fingerprint": manifest["fingerprint"]}
+    elif source == "csv":
+        df = load_data(cfg["data"]["path"])
+        train, val, test = temporal_split(df, cfg["split"]["train_ratio"], cfg["split"]["val_ratio"])
+        manifest = None
+        data_tags = {"data_source": "csv", "data_md5": file_md5(cfg["data"]["path"])}
+    else:
+        raise ValueError(f"data.source doit valoir 'gold' ou 'csv', pas {source!r}")
     X_train, y_train = train.drop(columns=target), train[target]
     X_val, y_val = val.drop(columns=target), val[target]
     X_test, y_test = test.drop(columns=target), test[target]
@@ -48,7 +78,9 @@ def run_training(cfg: dict) -> str:
     with mlflow.start_run(run_name=f"xgb-{cfg['resampling']}") as run:
         # 1. Traçabilité : config, version des données, tailles des splits
         mlflow.log_params(flatten(cfg))
-        mlflow.set_tag("data_md5", file_md5(cfg["data"]["path"]))
+        mlflow.set_tags(data_tags)
+        if manifest is not None:
+            mlflow.log_dict(manifest, "gold_manifest.json")
         mlflow.log_input(from_pandas(train, targets=target, name="train"), context="training")
         for name, split in [("train", train), ("val", val), ("test", test)]:
             mlflow.log_metric(f"{name}_rows", len(split))
@@ -91,7 +123,7 @@ def run_training(cfg: dict) -> str:
             f"Run {run.info.run_id} — test AP = {metrics['average_precision']:.4f}, seuil = {threshold:.3f}"
         )
 
-    promote_if_better(
-        client, model_name, version, cfg["mlflow"]["promotion_metric"], cfg["mlflow"]["promotion_mode"]
-    )
+    metric = cfg["mlflow"]["promotion_metric"]
+    champion_score = rescore_champion(client, model_name, metric, X_test, y_test, cost_fn, cost_fp)
+    promote_if_better(client, model_name, version, metric, cfg["mlflow"]["promotion_mode"], champion_score)
     return run.info.run_id
