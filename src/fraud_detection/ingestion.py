@@ -1,4 +1,6 @@
+import json
 import os
+from pathlib import Path
 
 import pandas as pd
 
@@ -40,3 +42,26 @@ def temporal_split(df: pd.DataFrame, train_ratio: float, val_ratio: float):
     test = df[df["Time"] > val_end]
 
     return train, val, test
+
+
+def load_gold_splits(gold_path: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Lit les splits préparés par la couche gold (Spark), avec pandas : pas besoin de Spark ici.
+
+    Retourne train, val, test et le manifeste (bornes, effectifs, empreinte des données).
+    """
+    manifest_path = Path(gold_path, "_manifest.json")
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Pas de couche gold dans {gold_path} : lance `fraud-detection ingest`.")
+    manifest = json.loads(manifest_path.read_text())
+
+    splits = []
+    for name in ("train", "val", "test"):
+        df = pd.read_parquet(gold_path, filters=[("split", "==", name)]).drop(columns="split")
+        # Parquet ne garantit pas l'ordre des lignes : on le fixe pour que
+        # deux entraînements sur les mêmes données donnent exactement le même modèle.
+        df = df.sort_values(list(df.columns), kind="stable").reset_index(drop=True)
+        expected = manifest["splits"][name]["rows"]
+        if len(df) != expected:
+            raise ValueError(f"{name} : {len(df)} lignes lues, {expected} attendues d'après le manifeste")
+        splits.append(df)
+    return splits[0], splits[1], splits[2], manifest

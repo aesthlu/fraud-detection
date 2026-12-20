@@ -2,8 +2,21 @@
 # et chaque valeur est enregistrée dans MLflow pour pouvoir rejouer un run.
 
 data:
-  path: data/creditcard.csv
+  path: data/creditcard.csv   # source brute, lue par `fraud-detection ingest`
   target: Class
+  # Ce que lit `fraud-detection train` :
+  #   gold -> les splits préparés par Spark (lancer `ingest` avant)
+  #   csv  -> le CSV brut, découpé par pandas (sans Spark ni Java)
+  source: gold
+
+# Lakehouse local en architecture médaillon (voir src/fraud_detection/lake/)
+lake:
+  bronze_path: data/lake/bronze/transactions        # brut, tout en texte, ajout seulement
+  silver_path: data/lake/silver/transactions        # typé, validé, dédoublonné
+  quarantine_path: data/lake/quarantine/transactions  # lignes rejetées + raison
+  gold_path: data/lake/gold/fraud_training          # train / val / test pour le modèle
+  max_rejected_ratio: 0.01   # au-delà de 1 % de lignes rejetées, l'ingestion échoue
+  experiment_name: fraud_detection_ingestion
 
 # Découpage temporel : on entraîne sur le passé, on valide/teste sur le futur.
 split:

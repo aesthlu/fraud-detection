@@ -23,12 +23,12 @@ ENV UV_COMPILE_BYTECODE=1 \
 #    mais n'est pas copié dans l'image (il pesait 1,1 Go).
 COPY pyproject.toml uv.lock README.md ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project
+    uv sync --locked --no-default-groups --no-install-project
 
 # 2. Le code du projet.
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev
+    uv sync --locked --no-default-groups
 
 # 3. Le modèle (change à chaque nouveau champion, donc en dernier).
 COPY model ./model
