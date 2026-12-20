@@ -47,12 +47,23 @@ docker run -p 8000:8000 fraud-detection-api
 
 La décision `is_fraud` applique le seuil métier choisi sur la validation à l'entraînement.
 
+## Front (Streamlit)
+
+Interface pour analyser une transaction ou un fichier CSV. Elle appelle l'API, qui doit tourner :
+
+```bash
+MODEL_DIR=model uv run uvicorn fraud_detection.api:app --port 8001   # terminal 1 : l'API
+uv run streamlit run src/fraud_detection/front/app.py                 # terminal 2 : http://localhost:8501
+```
+
+L'adresse de l'API se règle avec la variable `API_URL` (défaut : `http://localhost:8001`).
+
 ## Développement
 
 ```bash
 uv run pre-commit install      # une fois : vérifications automatiques à chaque commit
-uv run pytest                  # tous les tests (~30 s)
-uv run pytest -m "not slow"    # tests unitaires seulement (~5 s)
+uv run pytest                  # tous les tests (~55 s, Java requis pour les tests Spark)
+uv run pytest -m "not slow and not spark"   # tests rapides (~7 s)
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
 ```
 
