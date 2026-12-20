@@ -20,13 +20,11 @@ from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, IntegerType, StructField, StructType
 
-FEATURE_COLUMNS = ["Time", *[f"V{i}" for i in range(1, 29)], "Amount"]
-TARGET = "Class"
-BUSINESS_COLUMNS = [*FEATURE_COLUMNS, TARGET]
+from fraud_detection.schema import COLUMNS, FEATURES, TARGET
 
 # Le contrat de la couche silver : nom et type de chaque colonne métier.
 SILVER_SCHEMA = StructType(
-    [StructField(c, DoubleType(), nullable=False) for c in FEATURE_COLUMNS]
+    [StructField(c, DoubleType(), nullable=False) for c in FEATURES]
     + [StructField(TARGET, IntegerType(), nullable=False)]
 )
 
@@ -42,8 +40,8 @@ def _rejection_reason() -> Column:
 
     L'ordre compte : on signale d'abord le problème le plus fondamental.
     """
-    missing = reduce(or_, [F.col(c).isNull() for c in BUSINESS_COLUMNS])
-    unparsable = reduce(or_, [F.col(c).isNotNull() & F.col(f"_typed_{c}").isNull() for c in BUSINESS_COLUMNS])
+    missing = reduce(or_, [F.col(c).isNull() for c in COLUMNS])
+    unparsable = reduce(or_, [F.col(c).isNotNull() & F.col(f"_typed_{c}").isNull() for c in COLUMNS])
     return (
         F.when(missing, F.lit("valeur manquante"))
         .when(unparsable, F.lit("valeur non numérique"))
@@ -62,72 +60,70 @@ def build_silver(
 ) -> dict:
     bronze = spark.read.parquet(str(bronze_path))
 
-    # Règle bloquante n°1 : le contrat de colonnes. Sans elles, rien n'a de sens.
-    missing_cols = sorted(set(BUSINESS_COLUMNS) - set(bronze.columns))
-    if missing_cols:
+    # Règles bloquantes : sans ces colonnes ou sans données, rien n'a de sens.
+    if missing_cols := sorted(set(COLUMNS) - set(bronze.columns)):
         raise DataQualityError(f"Colonnes absentes de bronze : {missing_cols}")
+    if bronze.isEmpty():
+        raise DataQualityError("Bronze est vide.")
 
     # 1. Typage. try_cast renvoie NULL au lieu de planter si "abc" ne se convertit pas en nombre :
     #    on peut alors repérer la ligne et la mettre en quarantaine.
     typed = bronze.select(
-        *BUSINESS_COLUMNS,
+        *COLUMNS,
         *LINEAGE_COLUMNS,
         *[F.col(f.name).try_cast(f.dataType).alias(f"_typed_{f.name}") for f in SILVER_SCHEMA.fields],
     ).withColumn("_rejection_reason", _rejection_reason())
 
-    typed.cache()  # réutilisé 3 fois : on évite de relire et retyper bronze à chaque fois
-
-    # 2. Quarantaine : les lignes invalides, brutes, avec leur raison. Rien n'est perdu.
-    rejected = typed.filter(F.col("_rejection_reason").isNotNull()).select(
-        *BUSINESS_COLUMNS, *LINEAGE_COLUMNS, "_rejection_reason"
-    )
-
-    valid = typed.filter(F.col("_rejection_reason").isNull()).select(
-        *[F.col(f"_typed_{c}").alias(c) for c in BUSINESS_COLUMNS], *LINEAGE_COLUMNS
-    )
-
-    # 3. Doublons : même contenu métier. On garde la première ingestion (déterministe),
-    #    plutôt que dropDuplicates() qui garde une ligne au hasard.
-    first_seen = Window.partitionBy(*BUSINESS_COLUMNS).orderBy("_ingested_at", "_ingestion_id")
-    silver = (
-        valid.withColumn("_rank", F.row_number().over(first_seen)).filter(F.col("_rank") == 1).drop("_rank")
-    )
-
-    total = typed.count()
-    n_rejected = rejected.count()
-    n_valid = total - n_rejected
-    report: dict = {
-        "bronze_rows": total,
-        "rejected_rows": n_rejected,
-        "rejected_by_reason": {
-            r["_rejection_reason"]: r["count"]
-            for r in rejected.groupBy("_rejection_reason").count().collect()
-        },
-        "duplicate_rows_removed": n_valid - silver.count(),
-    }
-
-    # Règles bloquantes n°2 et 3 : on préfère ne rien produire plutôt que des données douteuses.
-    if total == 0:
-        raise DataQualityError("Bronze est vide.")
-    report["rejected_ratio"] = round(n_rejected / total, 6)
-    if report["rejected_ratio"] > max_rejected_ratio:
-        typed.unpersist()
-        raise DataQualityError(
-            f"{report['rejected_ratio']:.2%} de lignes rejetées (max {max_rejected_ratio:.2%}) : "
-            f"{report['rejected_by_reason']}"
+    typed.cache()  # réutilisé plusieurs fois : on évite de relire et retyper bronze à chaque fois
+    try:
+        # 2. Quarantaine : les lignes invalides, brutes, avec leur raison. Rien n'est perdu.
+        is_rejected = F.col("_rejection_reason").isNotNull()
+        rejected = typed.filter(is_rejected).select(*COLUMNS, *LINEAGE_COLUMNS, "_rejection_reason")
+        valid = typed.filter(~is_rejected).select(
+            *[F.col(f"_typed_{c}").alias(c) for c in COLUMNS], *LINEAGE_COLUMNS
         )
 
-    silver.write.mode("overwrite").parquet(str(silver_path))
-    rejected.write.mode("overwrite").parquet(str(quarantine_path))
-    typed.unpersist()
+        # 3. Doublons : même contenu métier. On garde la première ingestion (déterministe),
+        #    plutôt que dropDuplicates() qui garde une ligne au hasard.
+        first_seen = Window.partitionBy(*COLUMNS).orderBy("_ingested_at", "_ingestion_id")
+        silver = valid.withColumn("_rank", F.row_number().over(first_seen)).filter("_rank = 1").drop("_rank")
 
-    written = spark.read.parquet(str(silver_path))
-    stats = written.agg(
-        F.count("*").alias("rows"),
-        F.sum(TARGET).alias("frauds"),
-        F.min("Time").alias("time_min"),
-        F.max("Time").alias("time_max"),
-    ).first()
+        total = typed.count()
+        by_reason = {
+            r["_rejection_reason"]: r["count"]
+            for r in rejected.groupBy("_rejection_reason").count().collect()
+        }
+        n_rejected = sum(by_reason.values())
+        report: dict = {
+            "bronze_rows": total,
+            "rejected_rows": n_rejected,
+            "rejected_by_reason": by_reason,
+            "duplicate_rows_removed": total - n_rejected - silver.count(),
+            "rejected_ratio": round(n_rejected / total, 6),
+        }
+
+        # On préfère ne rien produire plutôt que des données douteuses.
+        if report["rejected_ratio"] > max_rejected_ratio:
+            raise DataQualityError(
+                f"{report['rejected_ratio']:.2%} de lignes rejetées "
+                f"(max {max_rejected_ratio:.2%}) : {by_reason}"
+            )
+
+        silver.write.mode("overwrite").parquet(str(silver_path))
+        rejected.write.mode("overwrite").parquet(str(quarantine_path))
+    finally:
+        typed.unpersist()
+
+    stats = (
+        spark.read.parquet(str(silver_path))
+        .agg(
+            F.count("*").alias("rows"),
+            F.sum(TARGET).alias("frauds"),
+            F.min("Time").alias("time_min"),
+            F.max("Time").alias("time_max"),
+        )
+        .first()
+    )
     assert stats is not None
     report |= {
         "silver_rows": stats["rows"],
@@ -143,5 +139,5 @@ def check_schema(df: DataFrame) -> None:
     """Vérifie qu'un DataFrame respecte le contrat silver (utile aux couches suivantes)."""
     actual = {f.name: f.dataType for f in df.schema.fields}
     for f in SILVER_SCHEMA.fields:
-        if actual.get(f.name) != f.dataType:
-            raise DataQualityError(f"{f.name} : attendu {f.dataType}, trouvé {actual.get(f.name)}")
+        if (found := actual.get(f.name)) != f.dataType:
+            raise DataQualityError(f"{f.name} : attendu {f.dataType}, trouvé {found}")

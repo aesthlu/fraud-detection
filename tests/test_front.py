@@ -14,7 +14,8 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from fraud_detection.front import api_client
-from fraud_detection.front.api_client import FEATURES, ApiError, load_examples
+from fraud_detection.front.api_client import ApiError, load_examples
+from fraud_detection.schema import FEATURES
 
 APP = str(Path(api_client.__file__).with_name("app.py"))  # chemin absolu
 HEALTH = {

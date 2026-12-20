@@ -1,8 +1,9 @@
 import pandas as pd
 import streamlit as st
 
-from fraud_detection.front.api_client import FEATURES, ApiError, load_examples, predict
-from fraud_detection.front.ui import hour_of, pct, require_api
+from fraud_detection.front.api_client import ApiError, load_examples, predict
+from fraud_detection.front.ui import fail, hour_of, pct, require_api
+from fraud_detection.schema import FEATURES
 
 st.title("🔎 Analyser une transaction")
 require_api()
@@ -13,9 +14,11 @@ V_COLUMNS = [f for f in FEATURES if f.startswith("V")]
 
 # Les champs du formulaire gardent leur valeur dans st.session_state (clé "f_<colonne>").
 # Choisir un exemple réécrit ces valeurs, puis Streamlit réaffiche le formulaire rempli.
-if "f_Time" not in st.session_state:
-    for f in FEATURES:
-        st.session_state[f"f_{f}"] = 0.0
+for f in FEATURES:
+    st.session_state.setdefault(f"f_{f}", 0.0)
+
+# L'exemple choisi (None en saisie manuelle) : sa vraie nature permet de juger le verdict.
+example = EXAMPLES.get(st.session_state.get("example") or "")
 
 
 def fill_from_example() -> None:
@@ -63,14 +66,12 @@ if submitted:
         with st.spinner("Analyse en cours…"):
             result = predict(transaction)
     except ApiError as e:
-        st.error(str(e), icon="⚠️")
-        st.stop()
+        fail(str(e))
     st.session_state["last_result"] = result
-    example = EXAMPLES.get(st.session_state.get("example") or "")
     st.session_state.setdefault("history", []).insert(
         0,
         {
-            "Transaction": st.session_state.get("example") or "Saisie manuelle",
+            "Transaction": example["label"] if example else "Saisie manuelle",
             "Montant (€)": transaction["Amount"],
             "Heure": hour_of(transaction["Time"]),
             "Probabilité": result["fraud_probability"],
@@ -100,10 +101,9 @@ if last:
         # plafonnée à 2 × seuil pour que la barre reste lisible.
         st.progress(min(proba / (2 * threshold), 1.0), text="Position par rapport au seuil (milieu = seuil)")
 
-        shown = EXAMPLES.get(st.session_state.get("example") or "")
-        if shown:
-            truth = "une fraude" if shown["is_fraud"] else "légitime"
-            right = shown["is_fraud"] == last["is_fraud"]
+        if example:
+            truth = "une fraude" if example["is_fraud"] else "légitime"
+            right = example["is_fraud"] == last["is_fraud"]
             msg = f"En réalité, cette transaction était **{truth}** : le modèle "
             msg += "a vu juste." if right else "s'est trompé."
             (st.info if right else st.warning)(msg, icon="🎯" if right else "🤔")
