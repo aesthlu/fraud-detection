@@ -38,7 +38,7 @@ def train_config(tmp_path, monkeypatch, transactions) -> dict:
     data_path = tmp_path / "transactions.csv"
     transactions.to_csv(data_path, index=False)
     return {
-        "data": {"path": str(data_path), "target": "Class"},
+        "data": {"path": str(data_path)},
         "split": {"train_ratio": 0.6, "val_ratio": 0.2},
         "resampling": "none",
         "model": {"n_estimators": 20, "max_depth": 3, "learning_rate": 0.3, "random_state": 42},
